@@ -664,7 +664,9 @@ def strip_images_from_messages(messages):
     for msg in messages:
         content = msg.get("content")
         if isinstance(content, list):
-            content = [{"type": block["type"]} if block.get("type") == "image" else block for block in content]
+            # @@@ahoaho XXX
+            # content = [{"type": block["type"]} if block.get("type") == "image" else block for block in content]
+            content = [{"type": block["type"]} if block.get("type") == "image" else block for block in content if isinstance(block, dict)]  # NOTE skip non-dict
             msg = {**msg, "content": content}
         result.append(msg)
     return result
@@ -805,6 +807,10 @@ def print_prompt_completions_sample(
                         # VLM format: content is a list of typed blocks, e.g.
                         # [{"type": "image", ...}, {"type": "text", "text": "..."}]
                         for block in content:
+                            # @@@ahoaho XXX
+                            if not isinstance(block, dict):
+                                # print(f"XXX block(format_entry): skip non-dict {type(block).__name__} XXX {block} XXX")
+                                continue
                             if block.get("type") == "text":
                                 t.append(block["text"])
                             elif block.get("type") == "image":
