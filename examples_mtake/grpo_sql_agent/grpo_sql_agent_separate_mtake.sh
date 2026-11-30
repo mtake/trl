@@ -10,7 +10,19 @@ fi
 
 START_TIME="$(${DATE_CMD} +%s)"
 START_TIME_STR="$(${DATE_CMD} -d @${START_TIME} +%Y%m%d-%H%M%S)"
-BASENAME="$(basename "${BASH_SOURCE}" .sh)"
+# @@@ahoaho XXX
+#BASENAME="$(basename "${BASH_SOURCE}" .sh)"
+if [[ -z "${SLURM_JOB_NAME:-}" ]]; then
+    # this is not a slurm job
+    SCRIPTNAME="${BASH_SOURCE}"
+elif [[ -t 0 || -t 1 ]]; then
+    # srun --pty connects stdio to tty
+    SCRIPTNAME="${BASH_SOURCE}"
+else
+    # sbatch
+    SCRIPTNAME="${SLURM_JOB_NAME}"
+fi
+BASENAME="$(basename "${SCRIPTNAME}" .sh)"
 HOSTNAME_S="$(hostname -s)"
 LOGFILE="${BASENAME}-${START_TIME_STR}-${HOSTNAME_S}.log"
 
