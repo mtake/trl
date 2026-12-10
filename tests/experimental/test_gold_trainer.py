@@ -61,7 +61,13 @@ from trl.experimental.utils import (
 )
 from trl.trainer.utils import RepeatSampler, identity
 
-from ..testing_utils import TrlTestCase, require_torch_accelerator
+from ..testing_utils import (
+    TrlTestCase,
+    is_ampere_or_newer,
+    require_kernels,
+    require_torch_accelerator,
+    require_vision,
+)
 
 
 @pytest.fixture(scope="module")
@@ -2185,6 +2191,47 @@ def test_on_policy_vlm_vllm_does_not_duplicate_repeated_sampler_batch(monkeypatc
     assert all(completion.endswith(eos_token) for completion in first_slice["original_completion_text"])
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.23.0"),
+    reason="transformers<5.23 ignores return_tensors=None in apply_chat_template (huggingface/transformers#50103)",
+)
+def test_on_policy_vlm_vllm_prompts_of_different_lengths(monkeypatch, tmp_path):
+    # Stand in for vLLM, which cannot run here
+    class RecordingVLLMGeneration:
+        def __init__(self, processing_class, **kwargs):
+            self.eos_token_id = processing_class.tokenizer.eos_token_id
+
+        def sync_weights(self):
+            pass
+
+        def generate(self, prompts, images, num_generations):
+            return None, [[100, self.eos_token_id] for _ in prompts], None, None, None
+
+    monkeypatch.setattr(gold_trainer_module, "is_vllm_available", lambda: True)
+    monkeypatch.setattr(gold_trainer_module, "VLLMGeneration", RecordingVLLMGeneration)
+    dataset = load_dataset("trl-internal-testing/zen-image", "conversational_prompt_completion", split="train")
+    dataset = dataset.select([0, 6])  # two prompts of different token lengths
+    trainer = GOLDTrainer(
+        model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+        teacher_model="trl-internal-testing/tiny-Mistral3ForConditionalGeneration",
+        args=GOLDConfig(
+            output_dir=str(tmp_path),
+            report_to="none",
+            use_vllm=True,
+            lmbda=1.0,
+            per_device_train_batch_size=2,  # both prompts in the same batch
+            max_length=None,
+            max_completion_length=4,
+            max_steps=1,
+        ),
+        train_dataset=dataset,
+    )
+
+    trainer.train()
+
+    assert trainer.state.log_history[-1]["train_loss"] is not None
+
+
 def test_vlm_uld_custom_collator_missing_raw_fields_raises_clear_error(tmp_path, vlm_dataset):
     trainer = _gold_vlm_trainer(tmp_path, vlm_dataset, use_uld_loss=True)
     device = trainer.accelerator.device
@@ -3359,3 +3406,59 @@ def test_xtoken_accumulation_matches_full_batch_update(tmp_path, loss_type):
     assert any(update.abs().sum() > 0 for update in updates[0].values())
     for name in updates[0]:
         torch.testing.assert_close(updates[0][name], updates[1][name], atol=1e-7, rtol=1e-4)
+
+
+@require_vision
+@require_kernels
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_train_vlm_flash_attention_image_mask_raises(tmp_path, vlm_dataset):
+    if torch.version.hip:
+        attn_implementation = "kernels-community/aiter-flash-attn@v2"
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        attn_implementation = "kernels-community/flash-attn4"
+    else:
+        attn_implementation = "kernels-community/flash-attn3"
+    training_args = GOLDConfig(
+        output_dir=str(tmp_path),
+        # On the language model only, which transformers does not check (#8862)
+        model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+        report_to="none",
+    )
+    with pytest.raises(ValueError, match="Flash Attention"):
+        GOLDTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=vlm_dataset,
+        )
+
+
+@require_vision
+@require_kernels
+@pytest.mark.skipif(
+    not is_ampere_or_newer() and torch_device != "xpu" and torch.version.hip is None,
+    reason="Flash Attention requires Ampere or newer GPU, XPU, or ROCm",
+)
+def test_train_vlm_flash_attention_teacher_image_mask_raises(tmp_path, vlm_dataset):
+    if torch.version.hip:
+        attn_implementation = "kernels-community/aiter-flash-attn@v2"
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        attn_implementation = "kernels-community/flash-attn4"
+    else:
+        attn_implementation = "kernels-community/flash-attn3"
+    training_args = GOLDConfig(
+        output_dir=str(tmp_path),
+        # On the language model only, which transformers does not check (#8862)
+        teacher_model_init_kwargs={"attn_implementation": {"text_config": attn_implementation}},
+        report_to="none",
+    )
+    with pytest.raises(ValueError, match="Flash Attention"):
+        GOLDTrainer(
+            model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            teacher_model="trl-internal-testing/tiny-Gemma3ForConditionalGeneration",
+            args=training_args,
+            train_dataset=vlm_dataset,
+        )
